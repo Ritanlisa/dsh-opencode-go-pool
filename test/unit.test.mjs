@@ -10,10 +10,22 @@ import test from 'node:test'
 import { OpenCodeGoAdapter, describeError } from '../lib/adapter.mjs'
 import { DEFAULT_MODEL, normalizeConfig } from '../lib/config.mjs'
 import { USER_AGENT, inferenceRequestHeaders, sessionHeaders, usageRequestHeaders } from '../lib/identity.mjs'
-import { chooseAccount, scoreOf } from '../lib/pool.mjs'
+import { chooseAccount, formatScore, scoreOf } from '../lib/pool.mjs'
 import { serializeMessages, buildRequestBody, countImageBlocks } from '../lib/serialize.mjs'
 import { translate, mapFinishReason, mapUsage } from '../lib/sse.mjs'
 import { StateStore } from '../lib/state.mjs'
+
+test('formatScore：面板显示 ×2500，内部分数不变', () => {
+  assert.equal(formatScore(0.04), '100')
+  assert.equal(formatScore(0.01), '25')
+  assert.equal(formatScore(0.004), '10')
+  assert.equal(formatScore(0.0008), '2.0')
+  assert.equal(formatScore(0), '0')
+  assert.equal(formatScore(Number.POSITIVE_INFINITY), '∞')
+  assert.equal(formatScore(Number.NaN), '0')
+  // 选号用的原值不受影响
+  assert.equal(scoreOf(usage(0, 10), 3.5) > 0, true)
+})
 
 // 单测不许写到真实的 ~/.dsh/opencode-go-pool（失败留档会落盘），全部导向临时目录。
 process.env.OPENCODE_GO_POOL_DIR = mkdtempSync(join(tmpdir(), 'ogpool-unit-'))
