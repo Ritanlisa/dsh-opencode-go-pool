@@ -220,6 +220,26 @@ babeldoc ──POST /v1/chat/completions──▶ 127.0.0.1:8791（本插件）
 
 ## 失败分流
 
+### 输入 + 输出超过上下文窗口（HTTP 400）
+
+模型窗口是 **输入 + 输出** 的合计。长会话里输入可能已经 80 万 tokens，而模型目录里的
+`max_tokens` 还是 38.4 万，加起来就超窗了，上游会回：
+
+```
+This model configuration accepts at most 1048576 combined input and output tokens.
+However, your request has 803884 input tokens and asks for 384000 output tokens
+```
+
+插件现在两层处理：
+
+1. **发之前**：估算输入（图片按 1200 tokens/张，其余 3 字符 ≈ 1 token），
+   若 `输入 + max_tokens > 窗口` 就先把 max_tokens 压到窗口内；
+2. **被拒时**：从 400 文案里取上游算出的**真实输入 token 数**，据此下调 max_tokens
+   并在**同一个账号**上重发一次（不冷却、不换号——换号也是同样的结果）；
+3. 输入本身已经占满窗口 → 直接报 `CONTEXT_TOO_LARGE`，提示压缩会话，不再逐号试错。
+
+窗口吃满的会话建议定期 `/compact`。
+
 | 上游 | 处理 |
 | --- | --- |
 | 401 / 403 | 该号冷却 30 分钟，换下一个 |

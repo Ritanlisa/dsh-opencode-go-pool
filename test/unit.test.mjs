@@ -11,7 +11,7 @@ import { OpenCodeGoAdapter, describeError } from '../lib/adapter.mjs'
 import { DEFAULT_MODEL, normalizeConfig } from '../lib/config.mjs'
 import { USER_AGENT, inferenceRequestHeaders, sessionHeaders, usageRequestHeaders } from '../lib/identity.mjs'
 import { chooseAccount, formatScore, scoreOf } from '../lib/pool.mjs'
-import { serializeMessages, buildRequestBody, countImageBlocks } from '../lib/serialize.mjs'
+import { serializeMessages, buildRequestBody, countImageBlocks, estimateInputTokens, fitMaxTokens, parseTokenBudgetError } from '../lib/serialize.mjs'
 import { translate, mapFinishReason, mapUsage } from '../lib/sse.mjs'
 import { StateStore } from '../lib/state.mjs'
 
@@ -1015,6 +1015,53 @@ test('adapter：HTTP 413 时去掉图片重建请求再发一次（不冷却账�
     assert.ok(!bodies[1].includes('data:image'), '413 之后必须去掉图片')
     assert.ok(chunks.some((chunk) => chunk.type === 'finish'), '重发后应当正常结束')
     assert.deepEqual(cooldowns, {}, '请求体太大跟账号无关，不该冷却')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('token 预算：解析上游报错、按窗口收敛 max_tokens', () => {
+  const text = 'Upstream request failed: [invalid_request_error] This model configuration accepts at most 1048576 combined input and output tokens. However, your request has 803884 input tokens and asks for 384000 output tokens (1187884 tokens total).'
+  const budget = parseTokenBudgetError(text)
+  assert.deepEqual(budget, { window: 1048576, inputTokens: 803884 })
+  assert.equal(fitMaxTokens({ maxTokens: 384000, inputTokens: 803884, contextWindow: 1048576 }), 244180)
+  assert.equal(fitMaxTokens({ maxTokens: 384000, inputTokens: 100, contextWindow: 1048576 }), 384000, 'sum <= window 时不动')
+  assert.equal(fitMaxTokens({ maxTokens: 384000, inputTokens: 1048576, contextWindow: 1048576 }), 0, '输入已占满窗口')
+  assert.equal(parseTokenBudgetError('some other 400'), undefined)
+})
+
+test('estimateInputTokens：base64 图片不按字符数折算', () => {
+  const big = 'data:image/png;base64,' + 'A'.repeat(2_000_000)
+  const body = {
+    model: 'm',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }, { type: 'image_url', image_url: { url: big } }] }],
+  }
+  const estimated = estimateInputTokens(body)
+  assert.ok(estimated < 5000, '2MB base64 不能算成几十万 token，实际 ' + estimated)
+  assert.ok(estimated >= 1200, '至少按一张图片计')
+})
+
+test('adapter：输入+输出超窗口时按上游报错下调 max_tokens 重发', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  let call = 0
+  globalThis.fetch = async (url, init) => {
+    call += 1
+    bodies.push(JSON.parse(init.body))
+    if (call === 1) {
+      return new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Upstream request failed: [invalid_request_error] This model configuration accepts at most 1048576 combined input and output tokens. However, your request has 803884 input tokens and asks for 384000 output tokens (1187884 tokens total).' } }), { status: 400, headers: { 'content-type': 'application/json' } })
+    }
+    const payload = JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 1 } })
+    return new Response('data: ' + payload + '\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  try {
+    const adapter = makeTestAdapter([])
+    const chunks = []
+    for await (const chunk of adapter.stream({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-token-fit' })) chunks.push(chunk)
+    assert.equal(bodies.length, 2, '应当重发一次')
+    assert.equal(bodies[0].max_tokens, 384000)
+    assert.equal(bodies[1].max_tokens, 1048576 - 803884 - 512, '重发时 max_tokens 收敛到窗口内')
+    assert.ok(chunks.some((chunk) => chunk.type === 'finish'))
   } finally {
     globalThis.fetch = originalFetch
   }
