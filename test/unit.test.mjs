@@ -10,7 +10,7 @@ import test from 'node:test'
 import { OpenCodeGoAdapter, describeError } from '../lib/adapter.mjs'
 import { DEFAULT_MODEL, normalizeConfig } from '../lib/config.mjs'
 import { USER_AGENT, inferenceRequestHeaders, sessionHeaders, usageRequestHeaders } from '../lib/identity.mjs'
-import { chooseAccount, formatScore, scoreOf } from '../lib/pool.mjs'
+import { chooseAccount, formatScore, pickContentFilterFallback, scoreOf } from '../lib/pool.mjs'
 import { serializeMessages, buildRequestBody, countImageBlocks, estimateInputTokens, fitMaxTokens, parseTokenBudgetError } from '../lib/serialize.mjs'
 import { translate, mapFinishReason, mapUsage } from '../lib/sse.mjs'
 import { StateStore } from '../lib/state.mjs'
@@ -1065,4 +1065,40 @@ test('adapter：输入+输出超窗口时按上游报错下调 max_tokens 重发
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('adapter：content_filter 且未吐字时换模型重试', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    bodies.push(JSON.parse(init.body))
+    if (bodies.length === 1) {
+      const p = JSON.stringify({ choices: [{ delta: {}, finish_reason: 'content_filter' }] })
+      return new Response('data: ' + p + '\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    const p = JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 1 } })
+    return new Response('data: ' + p + '\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  try {
+    const adapter = makeTestAdapter([], {
+      models: [
+        DEFAULT_MODEL,
+        { id: 'other-family-model', name: 'Other', contextWindow: 100000, maxTokens: 1000, defaultEffort: 'high', efforts: { off: 'off', low: 'low', high: 'high', max: 'max' }, input: ['text'] },
+      ],
+    })
+    const chunks = []
+    for await (const chunk of adapter.stream({ model: DEFAULT_MODEL.id, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-filter' })) chunks.push(chunk)
+    assert.equal(bodies.length, 2, '应当换模型重发一次')
+    assert.equal(bodies[0].model, DEFAULT_MODEL.id)
+    assert.equal(bodies[1].model, 'other-family-model', '第二次换成另一个家族的模型')
+    assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'), '最终应正常结束')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('pickContentFilterFallback：优先换家族，单模型时返回 undefined', () => {
+  assert.equal(pickContentFilterFallback([{ id: 'deepseek-v4.1-flash' }, { id: 'glm-5-air' }], 'deepseek-v4.1-flash'), 'glm-5-air')
+  assert.equal(pickContentFilterFallback([{ id: 'deepseek-v4.1-flash' }, { id: 'deepseek-v4-pro' }], 'deepseek-v4.1-flash'), 'deepseek-v4-pro')
+  assert.equal(pickContentFilterFallback([{ id: 'only' }], 'only'), undefined)
 })

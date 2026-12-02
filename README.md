@@ -240,6 +240,21 @@ However, your request has 803884 input tokens and asks for 384000 output tokens
 
 窗口吃满的会话建议定期 `/compact`。
 
+### 内容过滤（content_filter）
+
+上游安全策略在**出字之前**拒答时，SSE 里只有 `finish_reason: "content_filter"`、没有任何正文。
+这不是账号问题（同一个模型在每个号上表现一样），所以插件**不换号，换模型**：
+
+- 第一次被拒且还没吐字 → 自动换到**另一个家族**的模型重发（`deepseek-*` ↔ `glm-*` ↔ …）；
+- 最多重试 `contentFilter.maxRetries` 次（默认 1，设 0 关闭）；
+- 仍然被拒 → 报一条明确的说明，而不是干巴巴的 `model stopped: content_filter`。
+
+```json
+"contentFilter": { "maxRetries": 1 }
+```
+
+注意：这是「同一轮自动换模型」，会话里选的模型不变；如果被换的那个也必须用，把 `maxRetries` 设 0。
+
 | 上游 | 处理 |
 | --- | --- |
 | 401 / 403 | 该号冷却 30 分钟，换下一个 |
