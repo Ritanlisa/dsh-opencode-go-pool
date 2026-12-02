@@ -242,18 +242,23 @@ However, your request has 803884 input tokens and asks for 384000 output tokens
 
 ### 内容过滤（content_filter）
 
-上游安全策略在**出字之前**拒答时，SSE 里只有 `finish_reason: "content_filter"`、没有任何正文。
-这不是账号问题（同一个模型在每个号上表现一样），所以插件**不换号，换模型**：
+上游安全策略在**出字之前**拒答时，SSE 里只有 `finish_reason: "content_filter"`、没有任何正文、usage 也是 0/0。
 
-- 第一次被拒且还没吐字 → 自动换到**另一个家族**的模型重发（`deepseek-*` ↔ `glm-*` ↔ …）；
-- 最多重试 `contentFilter.maxRetries` 次（默认 1，设 0 关闭）；
-- 仍然被拒 → 报一条明确的说明，而不是干巴巴的 `model stopped: content_filter`。
+实测这类拒绝**多数是网关瞬时误判**，不是请求内容有问题：把出问题的会话全文（含工具参数，130 万字符）
+按段重放给上游，6 段全部 200；4 个账号分别重放也全部 200；同一轮里有时成功有时失败。
+所以现在的处理顺序是：
+
+1. **同模型原样重发**（`sameModelRetries`，默认 2 次）——瞬时误判重发常常就过；
+2. 仍失败 → 换一个**家族不同**的模型再试一次（`switchModel`，默认开）；
+3. 都失败 → 报一条明确说明，而不是干巴巴的 `model stopped: content_filter`。
 
 ```json
-"contentFilter": { "maxRetries": 1 }
+"contentFilter": { "sameModelRetries": 2, "switchModel": true }
 ```
 
-注意：这是「同一轮自动换模型」，会话里选的模型不变；如果被换的那个也必须用，把 `maxRetries` 设 0。
+每次 content_filter 都会记进 `errors.ndjson`（`kind: "content-filter"`），以后再出现能直接查是哪一步、哪个模型。
+
+注意：换模型是「同一轮自动切换」，会话里选的模型不变；`sameModelRetries: 0, switchModel: false` 可完全关闭自动重试。
 
 | 上游 | 处理 |
 | --- | --- |

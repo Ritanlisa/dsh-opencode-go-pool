@@ -1081,6 +1081,7 @@ test('adapter：content_filter 且未吐字时换模型重试', async () => {
   }
   try {
     const adapter = makeTestAdapter([], {
+      contentFilter: { sameModelRetries: 0, switchModel: true },
       models: [
         DEFAULT_MODEL,
         { id: 'other-family-model', name: 'Other', contextWindow: 100000, maxTokens: 1000, defaultEffort: 'high', efforts: { off: 'off', low: 'low', high: 'high', max: 'max' }, input: ['text'] },
@@ -1101,4 +1102,30 @@ test('pickContentFilterFallback：优先换家族，单模型时返回 undefined
   assert.equal(pickContentFilterFallback([{ id: 'deepseek-v4.1-flash' }, { id: 'glm-5-air' }], 'deepseek-v4.1-flash'), 'glm-5-air')
   assert.equal(pickContentFilterFallback([{ id: 'deepseek-v4.1-flash' }, { id: 'deepseek-v4-pro' }], 'deepseek-v4.1-flash'), 'deepseek-v4-pro')
   assert.equal(pickContentFilterFallback([{ id: 'only' }], 'only'), undefined)
+})
+
+test('adapter：content_filter 先同模型重试，再考虑换模型', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    bodies.push(JSON.parse(init.body))
+    if (bodies.length === 1) {
+      const p = JSON.stringify({ choices: [{ delta: {}, finish_reason: 'content_filter' }] })
+      return new Response('data: ' + p + '\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    const p = JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 1 } })
+    return new Response('data: ' + p + '\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  try {
+    const adapter = makeTestAdapter([], {
+      models: [DEFAULT_MODEL, { id: 'other-family-model', name: 'Other', contextWindow: 100000, maxTokens: 1000, defaultEffort: 'high', efforts: { off: 'off', low: 'low', high: 'high', max: 'max' }, input: ['text'] }],
+    })
+    const chunks = []
+    for await (const chunk of adapter.stream({ model: DEFAULT_MODEL.id, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-filter-same' })) chunks.push(chunk)
+    assert.equal(bodies.length, 2)
+    assert.equal(bodies[1].model, DEFAULT_MODEL.id, '默认先同模型重试')
+    assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
