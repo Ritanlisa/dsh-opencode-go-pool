@@ -249,12 +249,15 @@ However, your request has 803884 input tokens and asks for 384000 output tokens
 所以现在的处理顺序是：
 
 1. **同模型原样重发**（`sameModelRetries`，默认 2 次）——瞬时误判重发常常就过；
-2. 仍失败 → 换一个**家族不同**的模型再试一次（`switchModel`，默认开）；
+2. 仍失败 → 只有显式打开 `switchModel` 才会换一个**家族不同**的模型再试一次（**默认关**：
+   换模型会改变计费与行为，不该替用户决定）；
 3. 都失败 → 报一条明确说明，而不是干巴巴的 `model stopped: content_filter`。
 
 ```json
-"contentFilter": { "sameModelRetries": 2, "switchModel": true }
+"contentFilter": { "sameModelRetries": 2, "switchModel": false }
 ```
+
+想允许自动换模型就写 `"switchModel": true`；想连重试也关掉就 `"sameModelRetries": 0`。
 
 每次 content_filter 都会记进 `errors.ndjson`（`kind: "content-filter"`），以后再出现能直接查是哪一步、哪个模型。
 

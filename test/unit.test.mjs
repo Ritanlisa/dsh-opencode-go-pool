@@ -1129,3 +1129,43 @@ test('adapter：content_filter 先同模型重试，再考虑换模型', async (
     globalThis.fetch = originalFetch
   }
 })
+
+test('adapter：默认不自动换模型（contentFilter.switchModel 默认关）', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    bodies.push(JSON.parse(init.body))
+    const p = JSON.stringify({ choices: [{ delta: {}, finish_reason: 'content_filter' }] })
+    return new Response('data: ' + p + '\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  try {
+    const adapter = makeTestAdapter([], {
+      contentFilter: { sameModelRetries: 0 },
+      models: [
+        DEFAULT_MODEL,
+        { id: 'other-family-model', name: 'Other', contextWindow: 100000, maxTokens: 1000, defaultEffort: 'high', efforts: { off: 'off', low: 'low', high: 'high', max: 'max' }, input: ['text'] },
+      ],
+    })
+    const chunks = []
+    for await (const chunk of adapter.stream({ model: DEFAULT_MODEL.id, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-no-switch' })) chunks.push(chunk)
+    assert.equal(bodies.length, 1, '不应换模型重发')
+    assert.equal(bodies[0].model, DEFAULT_MODEL.id)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.equal(finish.reason.failure.code, 'CONTENT_FILTER')
+    assert.match(finish.reason.failure.message, /内容过滤/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('normalizeConfig：contentFilter.switchModel 默认 false', () => {
+  process.env.OPENCODE_GO_POOL_DIR = mkdtempSync(join(tmpdir(), 'ogpool-cf-'))
+  const base = {
+    provider: { id: 'opencode-go', name: 'OpenCode Go' },
+    models: [{ id: 'deepseek-v4.1-flash', name: 'x', contextWindow: 1000, maxTokens: 100, defaultEffort: 'high', efforts: { off: 'off' }, input: ['text'] }],
+    accounts: [{ id: 'go-1', label: 'Go 1', apiKeyEnv: 'K' }],
+  }
+  assert.equal(normalizeConfig(base).contentFilter.switchModel, false)
+  assert.equal(normalizeConfig({ ...base, contentFilter: { switchModel: true } }).contentFilter.switchModel, true)
+})
