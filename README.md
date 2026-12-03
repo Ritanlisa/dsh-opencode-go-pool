@@ -232,11 +232,13 @@ However, your request has 803884 input tokens and asks for 384000 output tokens
 
 插件现在两层处理：
 
-1. **发之前**：估算输入（图片按 1200 tokens/张，其余 3 字符 ≈ 1 token），
+1. **发之前**：估算输入（中/日/韩按 1 字 ≈ 1 token、其它 3.6 字符 ≈ 1 token，图片按 1200 tokens/张），
    若 `输入 + max_tokens > 窗口` 就先把 max_tokens 压到窗口内；
-2. **被拒时**：从 400 文案里取上游算出的**真实输入 token 数**，据此下调 max_tokens
+2. **被拒时**：从 400 文案里取上游算出的**真实输入 token 数**（两种文案都认：
+   `accepts at most N combined input and output tokens… request has M input tokens` 和
+   `Input too long: model limit N tokens, requested M tokens`），据此下调 max_tokens
    并在**同一个账号**上重发一次（不冷却、不换号——换号也是同样的结果）；
-3. 输入本身已经占满窗口 → 直接报 `CONTEXT_TOO_LARGE`，提示压缩会话，不再逐号试错。
+3. 输入本身已经占满窗口 → 直接报 `CONTEXT_TOO_LARGE`，提示 `/compact` 压缩会话或新开会话，不再逐号试错。
 
 窗口吃满的会话建议定期 `/compact`。
 

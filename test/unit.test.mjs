@@ -1169,3 +1169,56 @@ test('normalizeConfig：contentFilter.switchModel 默认 false', () => {
   assert.equal(normalizeConfig(base).contentFilter.switchModel, false)
   assert.equal(normalizeConfig({ ...base, contentFilter: { switchModel: true } }).contentFilter.switchModel, true)
 })
+
+test('token 预算：Input too long 格式也能解析并按真实输入收敛', () => {
+  const text = 'Upstream request failed: [invalid_request_error] Input too long: model limit 1048576 tokens, requested 1351052 tokens trace_id: abc'
+  const budget = parseTokenBudgetError(text, 384000)
+  assert.deepEqual(budget, { window: 1048576, inputTokens: 967052, requested: 1351052 })
+  assert.equal(fitMaxTokens({ maxTokens: 384000, inputTokens: budget.inputTokens, contextWindow: budget.window }), 81012)
+})
+
+test('adapter：Input too long 时按下调后的 max_tokens 重发', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  let call = 0
+  globalThis.fetch = async (url, init) => {
+    call += 1
+    bodies.push(JSON.parse(init.body))
+    if (call === 1) {
+      return new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Upstream request failed: [invalid_request_error] Input too long: model limit 1048576 tokens, requested 1351052 tokens trace_id: x' } }), { status: 400, headers: { 'content-type': 'application/json' } })
+    }
+    const payload = JSON.stringify({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 1 } })
+    return new Response('data: ' + payload + '\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  try {
+    const adapter = makeTestAdapter([])
+    const chunks = []
+    for await (const chunk of adapter.stream({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-input-too-long' })) chunks.push(chunk)
+    assert.equal(bodies.length, 2)
+    assert.equal(bodies[1].max_tokens, 1048576 - 967052 - 512)
+    assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('adapter：输入本身超出窗口时直接报 CONTEXT_TOO_LARGE 并提示压缩', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    bodies.push(JSON.parse(init.body))
+    return new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Input too long: model limit 1048576 tokens, requested 1600000 tokens trace_id: y' } }), { status: 400, headers: { 'content-type': 'application/json' } })
+  }
+  try {
+    const adapter = makeTestAdapter([])
+    let thrown
+    try {
+      for await (const _chunk of adapter.stream({ model: 'deepseek-v4.1-flash', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-overflow' })) { /* 消费完 */ }
+    } catch (error) { thrown = error }
+    assert.equal(bodies.length, 1, '输入本身就超了，重发也没用')
+    assert.equal(thrown?.code, 'CONTEXT_TOO_LARGE')
+    assert.match(thrown?.message ?? '', /compact/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
