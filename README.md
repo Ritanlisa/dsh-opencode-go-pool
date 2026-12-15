@@ -28,7 +28,7 @@
 
 | 模型 ID | 名称 | 上下文 | 输出上限 | 图片输入 |
 | --- | --- | --- | --- | --- |
-| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1017 | 1,000,000 | 384,000 | ✅ |
+| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1214 | 1,000,000 | 384,000 | ✅ |
 | `deepseek-v4-pro` | DeepSeek V4 Pro | 1,000,000 | 384,000 | — |
 | `glm-5.3` / `glm-5.3-flash` / `glm-5.2` | GLM-5.3 / 5.3-Flash / 5.2 | 1,000,000 | 131,072 | 5.3-Flash ✅ |
 | `gpt-6-luna` / `gpt-5.6-luna` | GPT-6 Luna / GPT-5.6 Luna | 1,050,000 | 128,000 | ✅ |
