@@ -10,7 +10,7 @@ import test from 'node:test'
 import { OpenCodeGoAdapter, describeError } from '../lib/adapter.mjs'
 import { DEFAULT_MODEL, normalizeConfig } from '../lib/config.mjs'
 import { USER_AGENT, inferenceRequestHeaders, sessionHeaders, usageRequestHeaders } from '../lib/identity.mjs'
-import { chooseAccount, formatScore, pickContentFilterFallback, scoreOf } from '../lib/pool.mjs'
+import { chooseAccount, effectivePercent, formatScore, isExhausted, pickContentFilterFallback, scoreOf } from '../lib/pool.mjs'
 import { serializeMessages, buildRequestBody, countImageBlocks, estimateInputTokens, fitMaxTokens, parseTokenBudgetError } from '../lib/serialize.mjs'
 import { translate, mapFinishReason, mapUsage } from '../lib/sse.mjs'
 import { StateStore } from '../lib/state.mjs'
@@ -53,6 +53,38 @@ test('scoreOf：边界语义', () => {
   assert.equal(scoreOf({ monthly: { percent: 50, resetsAt: now + 2 * DAY } }, 3.5, now), Number.POSITIVE_INFINITY, '预留窗口内记 ∞')
   assert.ok(Number.isNaN(scoreOf(undefined, 3.5, now)), '无数据 NaN')
   assert.equal(scoreOf({ monthly: { percent: 0 } }, 3.5, now), 1 / 26.5, '缺 resetsAt 保守按 30 天减预留')
+})
+
+test('scoreOf：取 5h / 周 / 月 三个窗口已用最大者参与打分', () => {
+  const now = Date.now()
+  const base = { monthly: { percent: 20, resetsAt: now + 10 * DAY }, weekly: { percent: 0 }, rolling: { percent: 0 } }
+  const rollingHot = { monthly: { percent: 20, resetsAt: now + 10 * DAY }, weekly: { percent: 0 }, rolling: { percent: 90 } }
+  const weeklyHot = { monthly: { percent: 20, resetsAt: now + 10 * DAY }, weekly: { percent: 85 }, rolling: { percent: 0 } }
+  assert.equal(effectivePercent(base), 20)
+  assert.equal(effectivePercent(rollingHot), 90)
+  assert.equal(effectivePercent(weeklyHot), 85)
+  assert.equal(scoreOf(rollingHot, 3.5, now), 0.1 / 6.5, '5h 已用 90% → 用 10% 算分子')
+  assert.equal(scoreOf(weeklyHot, 3.5, now), 0.15 / 6.5, '周已用 85% → 用 15% 算分子')
+  assert.ok(scoreOf(rollingHot, 3.5, now) < scoreOf(base, 3.5, now))
+  assert.equal(scoreOf({ monthly: { percent: 10, resetsAt: now + 10 * DAY }, weekly: { percent: 30 }, rolling: { percent: 100 } }, 3.5, now), 0, '5h 打满记 0')
+  assert.ok(Number.isNaN(effectivePercent(undefined)))
+})
+
+test('isExhausted / chooseAccount：5h 或周打满的号不再参与竞争', () => {
+  const now = Date.now()
+  assert.equal(isExhausted({ monthly: { percent: 10 }, rolling: { percent: 100 } }), true)
+  assert.equal(isExhausted({ monthly: { percent: 10 }, weekly: { percent: 100 } }), true)
+  assert.equal(isExhausted({ monthly: { percent: 10 }, weekly: { percent: 50 }, rolling: { percent: 30 } }), false)
+  const accounts = [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }]
+  const table = new Map([
+    ['a', { monthly: { percent: 5, resetsAt: now + 2 * DAY }, weekly: { percent: 0 }, rolling: { percent: 100 } }],
+    ['b', { monthly: { percent: 40, resetsAt: now + 10 * DAY }, weekly: { percent: 10 }, rolling: { percent: 10 } }],
+  ])
+  const pick = chooseAccount({
+    accounts, usageOf: (id) => table.get(id), cooldownOf: () => undefined,
+    config: { reserveDays: 3.5 }, sessionId: 's', state: { sessionAccount: () => undefined },
+  })
+  assert.equal(pick.account.id, 'b', '月额度低但 5h 已满的号要被跳过')
 })
 
 test('chooseAccount：会话钉号优先，耗尽后换号', () => {
@@ -1218,6 +1250,117 @@ test('adapter：输入本身超出窗口时直接报 CONTEXT_TOO_LARGE 并提示
     assert.equal(bodies.length, 1, '输入本身就超了，重发也没用')
     assert.equal(thrown?.code, 'CONTEXT_TOO_LARGE')
     assert.match(thrown?.message ?? '', /compact/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+/** 模拟上游 SSE：把 parts 逐个推完（每次 pull 一个），再按 error 断流（或正常关闭）。 */
+function sseReadable(parts, error) {
+  const encoder = new TextEncoder()
+  let index = 0
+  return new Response(new ReadableStream({
+    pull(controller) {
+      if (index < parts.length) {
+        controller.enqueue(encoder.encode(parts[index]))
+        index += 1
+        return
+      }
+      if (error !== undefined) controller.error(error)
+      else controller.close()
+    },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+test('adapter：已吐正文后流中断 → 自动带前缀续写，不报错中断', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  let call = 0
+  globalThis.fetch = async (url, init) => {
+    call += 1
+    bodies.push(JSON.parse(init.body))
+    if (call === 1) {
+      const part = 'data: ' + JSON.stringify({ choices: [{ delta: { content: '第一段' } }] }) + '\n\n'
+      return sseReadable([part], new TypeError('terminated'))
+    }
+    const part = 'data: ' + JSON.stringify({ choices: [{ delta: { content: '第二段' } }] }) + '\n\n'
+    const fin = 'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n'
+    return sseReadable([part, fin])
+  }
+  try {
+    const adapter = makeTestAdapter([])
+    const chunks = []
+    for await (const chunk of adapter.stream({ model: DEFAULT_MODEL.id, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-midway-text' })) chunks.push(chunk)
+
+    assert.equal(bodies.length, 2, '断流后应自动重发一次续写请求')
+    const cont = bodies[1].messages
+    assert.equal(cont[cont.length - 2].role, 'assistant')
+    assert.equal(cont[cont.length - 2].content, '第一段', '已输出正文作为 assistant 前缀')
+    assert.equal(cont[cont.length - 1].role, 'user')
+    assert.match(cont[cont.length - 1].content, /续写/)
+
+    const starts = chunks.filter((c) => c.type === 'block-start').map((c) => c.index)
+    assert.deepEqual(starts, [0, 1], '续写块序号接在已发出的块之后')
+    const ends = chunks.filter((c) => c.type === 'block-end').map((c) => c.index)
+    assert.deepEqual(ends, [0, 1], '开着的块要补 block-end')
+    const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    assert.equal(text, '第一段第二段')
+    const finish = chunks.find((c) => c.type === 'finish')
+    assert.equal(finish?.reason?.kind, 'stop', '整轮应正常结束而不是报错')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('adapter：只吐了 reasoning 就断流 → 整包重发，不附带续写前缀', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  let call = 0
+  globalThis.fetch = async (url, init) => {
+    call += 1
+    bodies.push(JSON.parse(init.body))
+    if (call === 1) {
+      const part = 'data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: '思考中…' } }] }) + '\n\n'
+      return sseReadable([part], new TypeError('terminated'))
+    }
+    const part = 'data: ' + JSON.stringify({ choices: [{ delta: { content: '最终答案' } }] }) + '\n\n'
+    const fin = 'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n'
+    return sseReadable([part, fin])
+  }
+  try {
+    const adapter = makeTestAdapter([])
+    const chunks = []
+    for await (const chunk of adapter.stream({ model: DEFAULT_MODEL.id, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-midway-reasoning' })) chunks.push(chunk)
+
+    assert.equal(bodies.length, 2)
+    assert.equal(bodies[1].messages.length, 1, 'reasoning 不算对用户可见的输出，原样重发')
+    assert.equal(bodies[1].messages[0].role, 'user')
+    const starts = chunks.filter((c) => c.type === 'block-start').map((c) => [c.index, c.blockType])
+    assert.deepEqual(starts, [[0, 'reasoning'], [1, 'text']])
+    const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+    assert.equal(text, '最终答案')
+    assert.equal(chunks.find((c) => c.type === 'finish')?.reason?.kind, 'stop')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('adapter：工具调用参数吐到一半断流 → 不续写，如实报错', async () => {
+  const bodies = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    bodies.push(JSON.parse(init.body))
+    const part = 'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'ops_bash', arguments: '{\"command\":\"ls' } }] } }] }) + '\n\n'
+    return sseReadable([part], new TypeError('terminated'))
+  }
+  try {
+    const adapter = makeTestAdapter([])
+    let thrown
+    try {
+      for await (const _chunk of adapter.stream({ model: DEFAULT_MODEL.id, messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], sessionId: 'session-midway-tool' })) { /* 消费 */ }
+    } catch (error) { thrown = error }
+    assert.equal(bodies.length, 1, '半个工具参数不能续写重发')
+    assert.match(thrown?.message ?? '', /流中断：terminated/)
   } finally {
     globalThis.fetch = originalFetch
   }

@@ -89,7 +89,7 @@ assert.equal(typeof adapterArg.imageRequestTarget, 'function')
 assert.equal(adapterArg.imageRequestPricing('opencode-go', 'deepseek-v4.1-flash'), undefined)
 assert.deepEqual(
   adapterArg.imageRequestTarget('opencode-go', 'deepseek-v4.1-flash', { width: 10, height: 20, bytes: 30 }),
-  { width: 10, height: 20, maxBytes: 30 },
+  { width: 10, height: 20, maxImageBytes: 2 * 1024 * 1024, imageTargetBytes: 30 },
 )
 console.log('adapter: prepareCall / imageRequest* 契约 OK')
 
