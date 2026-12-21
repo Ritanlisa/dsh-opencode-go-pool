@@ -1,7 +1,7 @@
 # dsh-opencode-go-pool
 
 [![npm version](https://img.shields.io/npm/v/dsh-opencode-go-pool.svg)](https://www.npmjs.com/package/dsh-opencode-go-pool)
-[![license](https://img.shields.io/npm/l/dsh-opencode-go-pool.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![node](https://img.shields.io/node/v/dsh-opencode-go-pool.svg)](package.json)
 
 把 N 个 OpenCode Go 订阅合并成 **一个** DSH 模型提供商，自动选号、会话粘滞、额度耗尽自动换号，并在输入框工具行显示各账号的用量曲线。
@@ -382,4 +382,4 @@ node test/e2e.mjs                # 真机冒烟（需要真实 key；可跳过�
 
 ## License
 
-[MIT](LICENSE) © 2026 Ritanlisa
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE）© 2026 Ritanlisa
